@@ -9,7 +9,7 @@ import { Button } from "@dynatrace/strato-components/buttons";
 import { Modal } from "@dynatrace/strato-components/overlays";
 import { Select, SelectOption, SelectContent } from "@dynatrace/strato-components-preview/forms";
 import Colors from "@dynatrace/strato-design-tokens/colors";
-import { CriticalIcon, ExternalLinkIcon, CopyIcon } from "@dynatrace/strato-icons";
+import { CriticalIcon, ExternalLinkIcon, CopyIcon, WarningIcon } from "@dynatrace/strato-icons";
 
 interface RaSample {
   value: string;
@@ -352,6 +352,25 @@ export const RequestAttributes = () => {
 
   return (
     <Flex flexDirection="column" gap={16} padding={32}>
+      <Flex
+        gap={12}
+        alignItems="flex-start"
+        padding={12}
+        role="note"
+        style={{
+          background: Colors.Background.Container.Warning.Default,
+          border: `1px solid ${Colors.Border.Warning.Default}`,
+          borderLeft: `4px solid ${Colors.Background.Container.Warning.Accent}`,
+          borderRadius: 6,
+        }}
+      >
+        <WarningIcon />
+        <Paragraph>
+          <Strong>Experimental feature.</Strong> Request Attribute discovery is still under
+          development. Results are derived by scanning trace spans and may be incomplete or change
+          between releases.
+        </Paragraph>
+      </Flex>
       <Flex flexDirection="column" gap={8}>
         <Heading level={2}>Request Attributes</Heading>
         <Paragraph>

@@ -14,6 +14,7 @@ import { TextInput } from "@dynatrace/strato-components/forms";
 import { Switch } from "@dynatrace/strato-components/forms";
 import { Button } from "@dynatrace/strato-components/buttons";
 import { Sheet } from "@dynatrace/strato-components/overlays";
+import { Select, SelectOption, SelectContent } from "@dynatrace/strato-components-preview/forms";
 import Colors from "@dynatrace/strato-design-tokens/colors";
 import { CriticalIcon } from "@dynatrace/strato-icons";
 import {
@@ -860,13 +861,30 @@ const KEYWORD_REGEX = _activeCatalog
 // the service is wrongly reported as "not a candidate" despite
 // having business-keyword endpoints. With routes attached directly
 // to the service row there's nothing to join.
-const SERVICES_QUERY = `timeseries {
+// ─── Scan window ──────────────────────────────────────────────────────────────
+const DEFAULT_FROM = "now()-30m";
+const WINDOW_OPTIONS = [
+  { label: "Last 30 minutes", short: "30m", long: "30 minutes", value: "now()-30m" },
+  { label: "Last 1 hour", short: "1h", long: "1 hour", value: "now()-1h" },
+  { label: "Last 6 hours", short: "6h", long: "6 hours", value: "now()-6h" },
+  { label: "Last 12 hours", short: "12h", long: "12 hours", value: "now()-12h" },
+  { label: "Last 1 day", short: "1d", long: "1 day", value: "now()-1d" },
+  { label: "Last 3 days", short: "3d", long: "3 days", value: "now()-3d" },
+  { label: "Last 7 days", short: "7d", long: "7 days", value: "now()-7d" },
+];
+const WindowContext = React.createContext<{ from: string; short: string; long: string }>({
+  from: DEFAULT_FROM, short: "30m", long: "30 minutes",
+});
+const useScanWindow = () => React.useContext(WindowContext);
+
+function buildServicesQuery(from: string): string {
+  return `timeseries {
     req = sum(dt.service.request.count, scalar: true)
   },
   union: true,
   by: { dt.smartscape.service, dt.entity.service, dt.service.name, service.name, endpoint.name, dt.agent.module.type, telemetry.sdk.language },
   filter: isNotNull(dt.smartscape.service) AND isNotNull(dt.agent.module.type),
-  from: now()-30m
+  from: ${from}
 | summarize {
     total_spans    = sum(req),
     http_endpoints = countDistinct(endpoint.name),
@@ -880,6 +898,7 @@ const SERVICES_QUERY = `timeseries {
 | fields service_id, entity_id, service_name, total_spans, http_endpoints, method_spans, technology, routes
 | sort total_spans desc
 | limit 500`;
+}
 
 // KEYWORD_REGEX is no longer used by the service list query (metrics-based now),
 // but is still consumed by the per-service method scoring below. Keep the constant.
@@ -895,10 +914,12 @@ void KEYWORD_REGEX;
 // via summarize-by, not on the raw event count. We compute a `calls`
 // aggregate so DQL accepts the summarize step (empty `{}` aggregation
 // is rejected by the parser, which would silently produce 0 rows).
-const GLOBAL_METHODS_QUERY = `fetch spans, from:now()-30m
+function buildGlobalMethodsQuery(from: string): string {
+  return `fetch spans, from:${from}
 | filter isNotNull(code.function)
 | summarize { calls = count() }, by: { class_name = code.namespace, method_name = code.function, span_name = span.name }
 | limit 20000`;
+}
 
 // Fleet-wide trace-joined endpoint↔method correlation. Powers BOTH global
 // views (HTTP endpoint candidates + Method candidates tabs).
@@ -945,12 +966,13 @@ const GLOBAL_METHODS_QUERY = `fetch spans, from:now()-30m
 // The client-side `filterGlobalToEndpointSubtree` groups by
 // (endpoint_service_id, endpoint, entry_span_id) and BFS-walks each
 // sample trace's subtree independently before merging candidates.
-const GLOBAL_ENDPOINT_METHODS_QUERY = `fetch spans, from:now()-30m
+function buildGlobalEndpointMethodsQuery(from: string): string {
+  return `fetch spans, from:${from}
 | filter isNotNull(span.name)
   AND (isNotNull(code.function) OR span.kind == "server" OR isNotNull(endpoint.name))
 | fieldsAdd trace_join_id = toString(trace.id)
 | join [
-    fetch spans, from:now()-30m
+    fetch spans, from:${from}
     | filter span.kind == "server"
       AND isNotNull(endpoint.name) AND endpoint.name != "NON_KEY_REQUESTS"
     | fieldsAdd endpoint = endpoint.name, endpoint_service_id = toString(dt.smartscape.service)
@@ -976,8 +998,9 @@ const GLOBAL_ENDPOINT_METHODS_QUERY = `fetch spans, from:now()-30m
     method_name = code.function,
     service_id = toString(dt.smartscape.service)
 | limit 500000`;
+}
 
-function buildEndpointsQuery(serviceId: string): string {
+function buildEndpointsQuery(serviceId: string, from: string = DEFAULT_FROM): string {
   const safe = serviceId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   // Match how the built-in Services UI filters per service: dt.smartscape.service
   // is a smartscape node ref, NOT a plain string, so a direct string equality
@@ -991,7 +1014,7 @@ function buildEndpointsQuery(serviceId: string): string {
   filter: (dt.smartscape.service == toSmartscapeId("${safe}") OR dt.entity.service == "${safe}")
       AND isNotNull(endpoint.name)
       AND endpoint.name != "NON_KEY_REQUESTS",
-  from: now()-30m
+  from: ${from}
 | summarize { calls = sum(req) }, by: { route = endpoint.name }
 | fieldsAdd http_method = null
 | filter calls > 0
@@ -999,12 +1022,12 @@ function buildEndpointsQuery(serviceId: string): string {
 | limit 100`;
 }
 
-function buildMethodsQuery(serviceId: string): string {
+function buildMethodsQuery(serviceId: string, from: string = DEFAULT_FROM): string {
   // Spans-based — only returns rows for services that emit OpenTelemetry spans.
   // OneAgent-only services have no spans in Grail, so this is intentionally empty
   // for the OneAgent-filtered service list above. Kept for future use.
   const safe = serviceId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  return `fetch spans, from:now()-30m
+  return `fetch spans, from:${from}
 | filter dt.entity.service == "${safe}"
 | filter isNotNull(code.function) and isNotNull(code.namespace)
 | summarize { calls = count() }, by: { class_name = code.namespace, method_name = code.function, span_name = span.name }
@@ -1027,7 +1050,7 @@ function buildMethodsQuery(serviceId: string): string {
 //   2. Outer fetch is restricted to spans of THIS service, then joined onto
 //      the inner side by trace.id so each span carries its endpoint label.
 //   3. Project only the columns the client tree-walker / scorer needs.
-function buildEndpointMethodsQuery(serviceId: string): string {
+function buildEndpointMethodsQuery(serviceId: string, from: string = DEFAULT_FROM): string {
   const safe = serviceId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   // Inner subquery is scoped to THIS service so the rep traces are the ones
   // containing this service's endpoint entry-points. Outer fetch is NOT
@@ -1069,12 +1092,12 @@ function buildEndpointMethodsQuery(serviceId: string): string {
   //      navigator, so any business candidate visible there shows here.
   //   5. Expand back into one row per pair so the outer join produces
   //      one (endpoint, entry_span_id) tag per rep trace.
-  return `fetch spans, from:now()-30m
+  return `fetch spans, from:${from}
 | filter isNotNull(span.name)
   AND (isNotNull(code.function) OR span.kind == "server" OR isNotNull(endpoint.name))
 | fieldsAdd trace_join_id = toString(trace.id)
 | join [
-    fetch spans, from:now()-30m
+    fetch spans, from:${from}
     | filter (dt.entity.service == "${safe}" OR dt.smartscape.service == toSmartscapeId("${safe}"))
     | filter span.kind == "server"
       AND isNotNull(endpoint.name) AND endpoint.name != "NON_KEY_REQUESTS"
@@ -1104,10 +1127,10 @@ function buildEndpointMethodsQuery(serviceId: string): string {
 // Pulls a single span with all of its attributes for the "Investigate full
 // method details" drilldown. Returns at most one row. Both trace.id and
 // span.id are uid-typed in Grail, so both go through `toUid()`.
-function buildSpanDetailQuery(traceId: string, spanId: string): string {
+function buildSpanDetailQuery(traceId: string, spanId: string, from: string = DEFAULT_FROM): string {
   const safeTrace = traceId.replace(/[^0-9a-fA-F]/g, "");
   const safeSpan = spanId.replace(/[^0-9a-fA-F]/g, "");
-  return `fetch spans, from:now()-30m
+  return `fetch spans, from:${from}
 | filter trace.id == toUid("${safeTrace}") AND span.id == toUid("${safeSpan}")
 | limit 1`;
 }
@@ -1119,7 +1142,7 @@ function buildSpanDetailQuery(traceId: string, spanId: string): string {
 // detail panel can render code-level identity. We keep ALL attributes per
 // row by NOT projecting (`fields`) — the spans event has a wide schema and
 // extra columns are essentially free at this scale.
-function buildTraceWaterfallQuery(traceId: string): string {
+function buildTraceWaterfallQuery(traceId: string, from: string = "now()-24h"): string {
   const safe = traceId.replace(/[^0-9a-fA-F]/g, "");
   // Window is intentionally much wider than the sample-traces lookup
   // (which uses now()-30m). The sample list is fetched once when the
@@ -1130,7 +1153,7 @@ function buildTraceWaterfallQuery(traceId: string): string {
   // nothing ("No spans recorded for this trace.") even though the
   // trace is perfectly valid. trace.id is unique so a 24h scan is
   // cheap regardless of window size.
-  return `fetch spans, from:now()-24h
+  return `fetch spans, from:${from}
 | filter trace.id == toUid("${safe}")
 | sort start_time asc
 | limit 500`;
@@ -1146,10 +1169,10 @@ function buildTraceWaterfallQuery(traceId: string): string {
 // entry-point span — which is what the waterfall subtree logic anchors
 // on. `dedup trace.id` after a recency sort keeps the newest unique
 // traces; we never return more than 5 to keep the navigator tight.
-function buildTraceSamplesQuery(serviceId: string, route: string): string {
+function buildTraceSamplesQuery(serviceId: string, route: string, from: string = DEFAULT_FROM): string {
   const safeService = serviceId.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
   const safeRoute = route.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
-  return `fetch spans, from:now()-30m
+  return `fetch spans, from:${from}
 | filter (dt.entity.service == "${safeService}" OR dt.smartscape.service == toSmartscapeId("${safeService}"))
 | filter endpoint.name == "${safeRoute}" AND span.kind == "server"
 | sort timestamp desc
@@ -3990,6 +4013,7 @@ function EndpointsExplorer({
   serviceName: string;
   serviceId: string;
 }) {
+  const win = useScanWindow();
   const [collectTarget, setCollectTarget] = useState<ScoredItem | null>(null);
   // Endpoint currently opened in the Investigate Methods sheet (null = closed).
   const [methodsTarget, setMethodsTarget] = useState<ScoredItem | null>(null);
@@ -4041,7 +4065,7 @@ function EndpointsExplorer({
               <Flex gap={6} alignItems="center">
                 {ep.http_method && <Chip color="neutral">{ep.http_method}</Chip>}
                 <Text style={{ color: Colors.Text.Neutral.Default, fontSize: "12px" }}>
-                  {rowData.calls.toLocaleString()} calls (30m)
+                  {rowData.calls.toLocaleString()} calls ({win.short})
                 </Text>
               </Flex>
             </Flex>
@@ -4098,7 +4122,7 @@ function EndpointsExplorer({
                 </Text>
               ) : totalMethods === 0 ? (
                 <Text style={{ color: Colors.Text.Neutral.Default, fontSize: "12px" }}>
-                  No method spans recorded for this endpoint in the last 30m.
+                  No method spans recorded for this endpoint in the last {win.short}.
                 </Text>
               ) : (
                 <Flex flexDirection="column" gap={4}>
@@ -4241,7 +4265,7 @@ function EndpointsExplorer({
             <Paragraph>
               {hideLow && endpoints.length > 0
                 ? "All endpoints are low-relevance. Toggle off to see them."
-                : "No HTTP endpoints found in the last 30 minutes for this service."}
+                : "No HTTP endpoints found in the last " + win.long + " for this service."}
             </Paragraph>
           </Flex>
         </DataTable.EmptyState>
@@ -5866,6 +5890,7 @@ function InvestigateMethodsSheet({
   candidates: MethodCandidate[];
   onClose: () => void;
 }) {
+  const win = useScanWindow();
   // Fallback exemplar from the candidate list, used while the dedicated
   // sample-traces query is still in flight (or if it returns nothing).
   // Prefer a server-kind candidate so the entry-point root is in scope.
@@ -5884,7 +5909,7 @@ function InvestigateMethodsSheet({
   // spans or shows an unusual code path.
   const samplesQuery =
     show && serviceId && route
-      ? buildTraceSamplesQuery(serviceId, route)
+      ? buildTraceSamplesQuery(serviceId, route, win.from)
       : "fetch spans | limit 0";
   const { data: samplesData, isLoading: samplesLoading } = useDql({
     query: samplesQuery,
@@ -5944,7 +5969,7 @@ function InvestigateMethodsSheet({
   const [{ allowSqlMethods }] = useUserSettings();
 
   const query = traceId
-    ? buildTraceWaterfallQuery(traceId)
+    ? buildTraceWaterfallQuery(traceId, WINDOW_OPTIONS.findIndex((o) => o.value === win.from) > 3 ? win.from : "now()-24h")
     : "fetch spans | limit 0";
   const { data, isLoading, error } = useDql({ query });
 
@@ -6331,14 +6356,15 @@ function InvestigateMethodsSheet({
 // ─── Service Detail (with own DQL hooks) ─────────────────────────────────────────
 
 function ServiceDetail({ service }: { service: ServiceRecord }) {
+  const win = useScanWindow();
   const { data: endpointsData, isLoading: endpointsLoading, error: endpointsError } = useDql({
-    query: buildEndpointsQuery(service.service_id),
+    query: buildEndpointsQuery(service.service_id, win.from),
   });
   // Per-endpoint span scan. Replaces the older global `buildMethodsQuery`
   // result so the Investigate Methods sheet can show methods scoped to a
   // single endpoint instead of a service-wide blob.
   const { data: methodsData, isLoading: methodsLoading, error: methodsError } = useDql({
-    query: buildEndpointMethodsQuery(service.service_id),
+    query: buildEndpointMethodsQuery(service.service_id, win.from),
   });
 
   const [{ allowSqlMethods, includeCrossServiceDescendants, keywordCategories, nonBusinessPhrases }] = useUserSettings();
@@ -6429,7 +6455,7 @@ function ServiceDetail({ service }: { service: ServiceRecord }) {
             {service.service_name}
           </Heading>
           <Flex gap={8} flexWrap="wrap">
-            <Chip color="neutral">{service.total_spans.toLocaleString()} requests (30m)</Chip>
+            <Chip color="neutral">{service.total_spans.toLocaleString()} requests ({win.short})</Chip>
             <Chip color="primary">{endpoints.length} endpoints</Chip>
             <Chip color="warning">
               {businessMethodCandidates} method candidate{businessMethodCandidates === 1 ? "" : "s"}
@@ -6490,6 +6516,7 @@ function ServicesPanel({
   // driven by the toggleable chips on the Business signals row.
   signalFilters: Set<string>;
 }) {
+  const win = useScanWindow();
   // Toggle: hide services that have zero business-relevant endpoints.
   // Off by default to keep the full picture.
   const [candidatesOnly, setCandidatesOnly] = useState(false);
@@ -6705,7 +6732,7 @@ function ServicesPanel({
                 </>
               ) : (
                 <>
-                  <Paragraph>No OneAgent-monitored services found in the last 30 minutes.</Paragraph>
+                  <Paragraph>No OneAgent-monitored services found in the last {win.long}.</Paragraph>
                   <Paragraph style={{ color: Colors.Text.Neutral.Default, fontSize: "12px" }}>
                     The list filters on <Strong>dt.agent.module.type</Strong> being set on
                     <Strong> dt.service.request.count</Strong>. Make sure
@@ -7867,6 +7894,7 @@ function GlobalEndpointsView({
   // set are shown.
   signalFilters: Set<string>;
 }) {
+  const win = useScanWindow();
   // Subscribed for keyword-catalog edits — keeps the route scores
   // reactive to the Manage business signals editor.
   const [{ keywordCategories, nonBusinessPhrases }] = useUserSettings();
@@ -8034,7 +8062,7 @@ function GlobalEndpointsView({
                 </Text>
               ) : totalMethods === 0 ? (
                 <Text style={{ color: Colors.Text.Neutral.Default, fontSize: "12px" }}>
-                  No method spans recorded for this endpoint in the last 30m.
+                  No method spans recorded for this endpoint in the last {win.short}.
                 </Text>
               ) : (
                 <Flex flexDirection="column" gap={4}>
@@ -8181,8 +8209,8 @@ function GlobalEndpointsView({
                 {searchQuery
                   ? `No endpoints match "${searchQuery}".`
                   : candidatesOnly
-                  ? "No business-keyword endpoints in the last 30 minutes."
-                  : "No endpoints found in the last 30 minutes."}
+                  ? `No business-keyword endpoints in the last ${win.long}.`
+                  : `No endpoints found in the last ${win.long}.`}
               </Paragraph>
             </Flex>
           </DataTable.EmptyState>
@@ -8270,6 +8298,7 @@ function GlobalMethodsView({
   // keywords intersect the set are shown.
   signalFilters: Set<string>;
 }) {
+  const win = useScanWindow();
   const serviceById = useMemo(() => {
     const m = new Map<string, ServiceRecord>();
     // Same dual-key indexing as the HTTP endpoints view — keep SOAP/Axis
@@ -8594,7 +8623,7 @@ function GlobalMethodsView({
                 <Paragraph>
                   {searchQuery
                     ? `No methods match "${searchQuery}".`
-                    : "No business-keyword method spans in the last 30 minutes."}
+                    : `No business-keyword method spans in the last ${win.long}.`}
                 </Paragraph>
               </Flex>
             </DataTable.EmptyState>
@@ -8653,9 +8682,12 @@ export const Discovery = () => {
   }, []);
   const clearSignalFilters = useCallback(() => setSignalFilters(new Set()), []);
   const [settings, writeSettings] = useUserSettings();
+  const [scanFrom, setScanFrom] = useState(DEFAULT_FROM);
+  const winOpt = WINDOW_OPTIONS.find((o) => o.value === scanFrom) ?? WINDOW_OPTIONS[0];
+  const winCtx = useMemo(() => ({ from: winOpt.value, short: winOpt.short, long: winOpt.long }), [winOpt]);
 
   const { data: servicesData, isLoading, error: servicesError } = useDql({
-    query: SERVICES_QUERY,
+    query: buildServicesQuery(scanFrom),
   });
   // Endpoint scan now ships inline with SERVICES_QUERY (via `routes`),
   // so the loading state for both is simply the services-query loading
@@ -8663,7 +8695,7 @@ export const Discovery = () => {
   // consumer site.
   const scanLoading = isLoading;
   const { data: methodScanData, isLoading: methodScanLoading, error: methodScanError } = useDql({
-    query: GLOBAL_METHODS_QUERY,
+    query: buildGlobalMethodsQuery(scanFrom),
   });
   // Fleet-wide trace-joined endpoint↔method correlation. Powers both the
   // HTTP endpoints tab (Method candidates column) and the Method
@@ -8682,7 +8714,7 @@ export const Discovery = () => {
     isLoading: globalEndpointMethodsLoading,
     error: globalEndpointMethodsError,
   } = useDql(
-    { query: GLOBAL_ENDPOINT_METHODS_QUERY, maxResultRecords: 50000 },
+    { query: buildGlobalEndpointMethodsQuery(scanFrom), maxResultRecords: 50000 },
     { enabled: viewMode !== "services" },
   );
 
@@ -8767,6 +8799,7 @@ export const Discovery = () => {
   );
 
   return (
+    <WindowContext.Provider value={winCtx}>
     <Flex flexDirection="column" gap={16} padding={24}>
       {/* Header */}
       <Flex justifyContent="space-between" alignItems="flex-start" gap={16}>
@@ -8785,6 +8818,18 @@ export const Discovery = () => {
         {/* Gear icon \u2192 opens the Settings sheet. Top-right of the page
             header. Houses the SQL methods opt-in (and any future scoring
             toggles). Persisted to localStorage via useUserSettings(). */}
+        <Select
+          value={scanFrom}
+          onChange={(val) => { if (val) { setScanFrom(val as string); setSelectedService(null); } }}
+          style={{ minWidth: 170 }}
+          aria-label="Time interval"
+        >
+          <SelectContent>
+            {WINDOW_OPTIONS.map((o) => (
+              <SelectOption key={o.value} value={o.value}>{o.label}</SelectOption>
+            ))}
+          </SelectContent>
+        </Select>
         <Button
           variant="default"
           onClick={() => setShowSettings(true)}
@@ -8898,5 +8943,6 @@ export const Discovery = () => {
       )}
 
     </Flex>
+    </WindowContext.Provider>
   );
 };

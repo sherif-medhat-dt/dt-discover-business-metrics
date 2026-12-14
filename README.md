@@ -118,6 +118,8 @@ A field-level view showing every named parameter across all app-created rules, w
 
 ### Request Attributes Tab
 
+> **Experimental:** this tab is marked as experimental in the UI (a banner is shown at the top of the page). Results are derived from scanning spans and may be incomplete or change between releases.
+
 The **Request Attributes** page discovers Dynatrace Request Attributes that are actively capturing data by scanning distributed trace spans. Unlike the Dynatrace Settings UI — which shows all *configured* attributes regardless of traffic — this page shows only attributes that have actually appeared in spans during the selected time interval.
 
 #### How it works
